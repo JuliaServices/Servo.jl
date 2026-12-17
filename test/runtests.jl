@@ -229,6 +229,23 @@ end
     end
 end
 
+@testset "raw route metadata and captures for overlapping paths" begin
+    r = Servo.Router()
+    auth = Servo.Public()
+    handler = req -> "ok"
+    fallback = Servo.register!(r, :GET, "/files/{bucket}/{rest...}", handler; auth)
+    @test [(p.name, p.type, p.source) for p in fallback.params] ==
+          [(:bucket, String, :path), (:rest, String, :path)]
+    exact = Servo.register!(r, "GET", "/files/public/{name}", handler; auth)
+    Servo.register!(r, :PUT, "/files/{id}/{name}", handler; auth)
+    @test Servo.matchroute(r, "GET", "/files/public/info") == (exact, Dict(:name => "info"))
+    @test Servo.matchroute(r, "GET", "/files/1/a/b") == (fallback, Dict(:bucket => "1", :rest => "a/b"))
+    @test Servo.matchroute(r, "DELETE", "/files/public/info") === :method_not_allowed
+    @test Servo.allowedmethods(r, ["files", "public", "info"]) == ["GET", "HEAD", "PUT"]
+    @test_throws ArgumentError Servo.register!(r, :GET, "/files/{id}/{id}", handler; auth)
+    @test_throws ArgumentError Servo.register!(r, :GET, "/files/{rest...}/tail", handler; auth)
+end
+
 @testset "raw handlers" begin
     r = Servo.Router()
 

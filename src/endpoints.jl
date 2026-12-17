@@ -145,10 +145,9 @@ struct RawFn{F}
     f::F
 end
 
-function Endpoint(; method::Symbol, path::AbstractString, target,
-                    params::Vector{Param}=Param[], auth=nothing, binder=nothing,
-                    rawhandler=nothing, name::AbstractString="", format::Format=JSONFormat(),
-                    returns=nothing)
+# Path parsing and validation are independent of the handler. Keep one copy
+# of this work when compiling applications with many distinct handlers.
+@noinline function endpoint_metadata(method, path, params, auth, name, format)
     auth === nothing && throw(ArgumentError(
         "endpoint `$method $path` does not declare an auth scheme: pass `auth=Servo.Public()` " *
         "to explicitly expose it without authentication, or provide a `Servo.AuthScheme`"))
@@ -158,8 +157,26 @@ function Endpoint(; method::Symbol, path::AbstractString, target,
         "endpoint `$method $path`: unsupported method; expected one of $(join(METHODS, ", "))"))
     checkformat(format)
     segments = parsepattern(path)
-    validateparams(method, path, segments, params)
+    if params === nothing
+        # A raw route advertises the path parameters it captures for introspection.
+        params = Param[Param(s, String, :path) for s in placeholdersyms(segments)]
+    else
+        validateparams(method, path, segments, params)
+    end
     nm = isempty(name) ? "$method $path" : String(name)
+    return nm, segments, params
+end
+
+function Endpoint(; method::Symbol, path::AbstractString, target,
+                    params::Vector{Param}=Param[], auth=nothing, binder=nothing,
+                    rawhandler=nothing, name::AbstractString="", format::Format=JSONFormat(),
+                    returns=nothing)
+    return _endpoint(method, path, target, params; auth, binder, rawhandler, name, format, returns)
+end
+
+function _endpoint(method::Symbol, path::AbstractString, target, params;
+                   auth, binder=nothing, rawhandler=nothing, name, format, returns=nothing)
+    nm, segments, params = endpoint_metadata(method, path, params, auth, name, format)
     if rawhandler !== nothing
         binder === nothing || throw(ArgumentError(
             "endpoint `$method $path`: `binder` and `rawhandler` are mutually exclusive"))

@@ -70,10 +70,7 @@ like any public endpoint).
 function register!(r::Router, method::Union{Symbol, AbstractString}, path::AbstractString, handler::F;
                    auth=nothing, name::AbstractString="", format::Format=TextFormat()) where {F}
     m = method isa Symbol ? method : Symbol(uppercase(String(method)))
-    # introspection-only params: a raw route still advertises what it captures
-    params = Param[Param(s, String, :path) for s in placeholdersyms(parsepattern(path))]
-    return register!(r, Endpoint(; method=m, path, target=handler, params,
-                                   rawhandler=RawFn(handler), auth, name, format))
+    return register!(r, _endpoint(m, path, handler, nothing; rawhandler=RawFn(handler), auth, name, format))
 end
 register!(method::Union{Symbol, AbstractString}, path::AbstractString, handler; kw...) =
     register!(ROUTER, method, path, handler; kw...)
@@ -111,21 +108,18 @@ end
 
 function _matchroute(endpoints::Vector{Endpoint}, method::Symbol, segs::AbstractVector{<:AbstractString})
     best = nothing
-    bestsegs = nothing
     pathmatched = false
     for ep in endpoints
-        params = matchsegments(ep.segments, segs)
-        params === nothing && continue
+        matches(ep.segments, segs) || continue
         if ep.method != method
             pathmatched = true
-            continue
-        end
-        if best === nothing || morespecific(ep.segments, bestsegs::Vector{Segment})
-            best = (ep, params)
-            bestsegs = ep.segments
+        elseif best === nothing || morespecific(ep.segments, best.segments)
+            best = ep
         end
     end
-    best !== nothing && return best
+    # Only materialize captures for the winning route. Method mismatches
+    # and less specific patterns do not need a dictionary or joined path.
+    best === nothing || return (best, captureparams(best.segments, segs))
     return pathmatched ? :method_not_allowed : nothing
 end
 
@@ -137,7 +131,7 @@ function allowedmethods(r::Router, segs::AbstractVector{<:AbstractString})
     lock(r.lock)
     try
         for ep in r.endpoints
-            matchsegments(ep.segments, segs) === nothing && continue
+            matches(ep.segments, segs) || continue
             method = String(ep.method)
             method in methods || push!(methods, method)
         end
@@ -148,20 +142,28 @@ function allowedmethods(r::Router, segs::AbstractVector{<:AbstractString})
     return sort!(methods)
 end
 
-function matchsegments(pattern::Vector{Segment}, segs::AbstractVector{<:AbstractString})
+function matches(pattern::Vector{Segment}, segs::AbstractVector{<:AbstractString})
     n = length(pattern)
     if !isempty(pattern) && last(pattern).kind === :catchall
-        length(segs) >= n || return nothing   # a catch-all consumes at least one segment
+        length(segs) >= n || return false   # a catch-all consumes at least one segment
     else
-        length(segs) == n || return nothing
+        length(segs) == n || return false
     end
     # Reject unmatched literals before allocating captured parameters.
     for i in 1:n
         p = pattern[i]
-        p.kind === :literal && p.text != segs[i] && return nothing
+        p.kind === :literal && p.text != segs[i] && return false
     end
+    return true
+end
+
+function matchsegments(pattern::Vector{Segment}, segs::AbstractVector{<:AbstractString})
+    return matches(pattern, segs) ? captureparams(pattern, segs) : nothing
+end
+
+function captureparams(pattern::Vector{Segment}, segs::AbstractVector{<:AbstractString})
     params = Dict{Symbol, String}()
-    for i in 1:n
+    for i in eachindex(pattern)
         p = pattern[i]
         if p.kind === :capture
             params[p.sym] = String(segs[i])
