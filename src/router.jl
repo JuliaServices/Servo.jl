@@ -5,14 +5,67 @@ An ordered, introspectable collection of [`Endpoint`](@ref)s with pure-Julia pat
 matching. Routers are plain values: construct as many as you like (isolated
 routers make endpoints unit-testable) and pass one to `Servo.run!`/`Servo.serve!`.
 The `@GET`/`@POST`/… macros default to the global `Servo.ROUTER` for convenience.
+Use `register!` and `empty!` to update a router. Treat the `endpoints` vector and
+its patterns as read-only when inspecting it.
 """
 struct Router
     endpoints::Vector{Endpoint}
     lock::ReentrantLock
+    literals::Vector{Dict{String,Vector{Int}}}
+    fallback::Vector{Int}
+
+    function Router(endpoints, lk)
+        r = new(endpoints, lk, Dict{String,Vector{Int}}[], Int[])
+        for (i, ep) in pairs(r.endpoints)
+            indexroute!(r, ep, i)
+        end
+        return r
+    end
 end
+
+# A matching path has to contain every literal at its position. Index the
+# route under just one of them so a lookup visits each candidate once. Pick
+# the shortest list to avoid putting a whole API under a shared prefix or
+# suffix. A pattern with no literals is always a candidate.
+function indexroute!(r::Router, ep::Endpoint, i::Int)
+    best = nothing
+    for pos in reverse(eachindex(ep.segments))
+        seg = ep.segments[pos]
+        seg.kind === :literal || continue
+        while length(r.literals) < pos
+            push!(r.literals, Dict{String,Vector{Int}}())
+        end
+        ids = get!(Vector{Int}, r.literals[pos], seg.text)
+        if best === nothing || length(ids) < length(best)
+            best = ids
+            isempty(ids) && break
+        end
+    end
+    push!(best === nothing ? r.fallback : best, i)
+    return
+end
+
+# A replacement has the same literals at the same positions, even when the
+# shortest list has changed since registration.
+literalkey(s::Segment) = s.kind === :literal ? s.text : nothing
+literalkey(s::AbstractString) = s
+
+function candidates(r::Router, segs)
+    positions = 0:min(length(r.literals), length(segs))
+    buckets = (i == 0 ? r.fallback : get(r.literals[i], literalkey(segs[i]), ()) for i in positions)
+    return Iterators.flatten(buckets)
+end
+
 Router() = Router(Endpoint[], ReentrantLock())
 
-Base.empty!(r::Router) = (lock(() -> empty!(r.endpoints), r.lock); r)
+function Base.empty!(r::Router)
+    lock(r.lock) do
+        empty!(r.endpoints)
+        empty!(r.literals)
+        empty!(r.fallback)
+    end
+    return r
+end
 
 """default router used by the endpoint macros and `Servo.run!` when none is given"""
 const ROUTER = Router()
@@ -34,12 +87,19 @@ sameshape(a::Vector{Segment}, b::Vector{Segment}) = length(a) == length(b) &&
 
 function register!(r::Router, ep::Endpoint)
     lock(r.lock) do
-        i = findfirst(e -> e.method == ep.method && sameshape(e.segments, ep.segments), r.endpoints)
-        if i === nothing
+        slot = 0
+        for i in candidates(r, ep.segments)
+            prev = r.endpoints[i]
+            if prev.method == ep.method && sameshape(prev.segments, ep.segments)
+                slot = slot == 0 ? i : min(slot, i)
+            end
+        end
+        if slot == 0
             push!(r.endpoints, ep)
+            indexroute!(r, ep, length(r.endpoints))
         else
             @warn "replacing already-registered endpoint" method=ep.method path=ep.path
-            r.endpoints[i] = ep
+            r.endpoints[slot] = ep
         end
     end
     return ep
@@ -100,21 +160,24 @@ function matchroute(r::Router, method::Symbol, segs::AbstractVector{<:AbstractSt
     # explicit lock/unlock: a `lock() do` closure would box the scan state below
     lock(r.lock)
     try
-        return _matchroute(r.endpoints, method, segs)
+        return _matchroute(r, method, segs)
     finally
         unlock(r.lock)
     end
 end
 
-function _matchroute(endpoints::Vector{Endpoint}, method::Symbol, segs::AbstractVector{<:AbstractString})
+function _matchroute(r::Router, method::Symbol, segs::AbstractVector{<:AbstractString})
     best = nothing
+    bestindex = 0
     pathmatched = false
-    for ep in endpoints
+    for i in candidates(r, segs)
+        ep = r.endpoints[i]
         matches(ep.segments, segs) || continue
         if ep.method != method
             pathmatched = true
-        elseif best === nothing || morespecific(ep.segments, best.segments)
+        elseif best === nothing || morespecific(ep.segments, best.segments, i < bestindex)
             best = ep
+            bestindex = i
         end
     end
     # Only materialize captures for the winning route. Method mismatches
@@ -130,7 +193,8 @@ function allowedmethods(r::Router, segs::AbstractVector{<:AbstractString})
     methods = String[]
     lock(r.lock)
     try
-        for ep in r.endpoints
+        for i in candidates(r, segs)
+            ep = r.endpoints[i]
             matches(ep.segments, segs) || continue
             method = String(ep.method)
             method in methods || push!(methods, method)
@@ -179,11 +243,12 @@ segrank(s::Segment) = s.kind === :literal ? 2 : s.kind === :catchall ? 0 : 1
 
 # `a` is more specific than `b`, both having matched the same path: leftmost
 # rank difference decides (positions past a catch-all-terminated pattern rank 0)
-function morespecific(a::Vector{Segment}, b::Vector{Segment})
+function morespecific(a::Vector{Segment}, b::Vector{Segment}, earlier::Bool=false)
     for i in 1:max(length(a), length(b))
         ra = i <= length(a) ? segrank(a[i]) : 0
         rb = i <= length(b) ? segrank(b[i]) : 0
         ra == rb || return ra > rb
     end
-    return false
+    # Candidates from different buckets can arrive out of registration order.
+    return earlier
 end

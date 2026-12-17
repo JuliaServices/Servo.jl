@@ -246,6 +246,42 @@ end
     @test_throws ArgumentError Servo.register!(r, :GET, "/files/{rest...}/tail", handler; auth)
 end
 
+@testset "indexed routes and replacement" begin
+    r = Servo.Router()
+    auth = Servo.Public()
+    add(m, p) = Servo.register!(r, m, p, req -> "ok"; auth)
+    root = add(:GET, "/")
+    fallback = add(:GET, "/{any...}")
+    a = add(:GET, "/v1/teams/{id}/info")
+    add(:GET, "/v1/users/{id}/info")
+    add(:GET, "/v1/groups/{id}/info")
+    add(:DELETE, "/v1/teams/{id}/info")
+    specific = add(:GET, "/v1/teams/new/info")
+    add(:POST, "/v1/{kind}/{item}/info")
+    @test Servo.matchroute(r, "GET", "/")[1] === root
+    @test Servo.matchroute(r, "GET", "/other")[1] === fallback
+    @test Servo.matchroute(r, "GET", "/v1/teams/new/info")[1] === specific
+    segs = split("v1/teams/7/info", '/')
+    @test Servo.matchroute(r, :GET, segs) == (a, Dict(:id => "7"))
+    @test Servo.allowedmethods(r, segs) == ["DELETE", "GET", "HEAD", "POST"]
+    @test_logs (:warn, r"replacing") add(:GET, "/v1/teams/{team}/info")
+    @test length(r.endpoints) == 8
+    @test Servo.matchroute(r, :GET, segs) == (r.endpoints[3], Dict(:team => "7"))
+    copied = Servo.Router(copy(r.endpoints), ReentrantLock())
+    # A pre-populated vector can contain equal shapes. A full tie still
+    # goes to the earlier endpoint, including after replacement.
+    tied = Servo.Router([a, r.endpoints[3]], ReentrantLock())
+    @test Servo.matchroute(tied, :GET, segs)[1] === a
+    @test_logs (:warn, r"replacing") Servo.register!(tied, :GET, "/v1/teams/{newid}/info", req -> "ok"; auth)
+    @test Servo.matchroute(tied, :GET, segs)[2] == Dict(:newid => "7")
+    @test empty!(r) === r
+    @test Servo.matchroute(r, :GET, segs) === nothing
+    @test isempty(Servo.allowedmethods(r, segs))
+    @test Servo.matchroute(copied, :GET, segs)[2] == Dict(:team => "7")
+    again = add(:GET, "/v1/teams/{id}/info")
+    @test Servo.matchroute(r, :GET, segs)[1] === again
+end
+
 @testset "raw handlers" begin
     r = Servo.Router()
 

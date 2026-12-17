@@ -166,9 +166,12 @@ compare them segment-by-segment from the left — literal > single-segment match
 earlier registration. This reproduces HTTP.Router's exact-first backtracking
 winner on every overlap, but as a two-line documented rule. Registering a
 second route with the same *match shape* (`/users/{id}` vs `/users/*`) replaces
-the first with a warning. Matching is a linear scan over the introspectable
-`Vector{Endpoint}` — at real app scale that's noise, and a derived index can
-appear behind `matchroute` later without any interface change.
+the first with a warning. Each route with literals is indexed under one
+literal and its segment position. Registration chooses the shortest candidate
+list at that time. Patterns without literals are always candidates. Matching
+still checks the entire pattern and breaks ties by registration order. The
+ordered `Vector{Endpoint}` remains available for introspection. Update routes
+through `register!` and `empty!` so the index stays in sync.
 
 **Raw handlers** are the escape hatch (and the HTTP.Router migration path) for
 routes that don't fit the endpoint model — file serving, proxies, protocol
