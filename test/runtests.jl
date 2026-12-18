@@ -261,6 +261,87 @@ end
     @test_throws ArgumentError Servo.register!(r, :GET, "/files/{rest...}/tail", handler; auth)
 end
 
+@testset "indexed routes and replacement" begin
+    r = Servo.Router()
+    auth = Servo.Public()
+    add(m, p) = Servo.register!(r, m, p, req -> "ok"; auth)
+    root = add(:GET, "/")
+    fallback = add(:GET, "/{any...}")
+    a = add(:GET, "/v1/teams/{id}/info")
+    add(:GET, "/v1/users/{id}/info")
+    add(:GET, "/v1/groups/{id}/info")
+    add(:DELETE, "/v1/teams/{id}/info")
+    specific = add(:GET, "/v1/teams/new/info")
+    add(:POST, "/v1/{kind}/{item}/info")
+    @test Servo.matchroute(r, "GET", "/")[1] === root
+    @test Servo.matchroute(r, "GET", "/other")[1] === fallback
+    @test Servo.matchroute(r, "GET", "/v1/teams/new/info")[1] === specific
+    segs = split("v1/teams/7/info", '/')
+    @test Servo.matchroute(r, :GET, segs) == (a, Dict(:id => "7"))
+    @test Servo.allowedmethods(r, segs) == ["DELETE", "GET", "HEAD", "POST"]
+    @test_logs (:warn, r"replacing") add(:GET, "/v1/teams/{team}/info")
+    @test length(r.endpoints) == 8
+    @test Servo.matchroute(r, :GET, segs) == (r.endpoints[3], Dict(:team => "7"))
+    copied = Servo.Router(copy(r.endpoints), ReentrantLock())
+    # A pre-populated vector can contain equal shapes. A full tie still
+    # goes to the earlier endpoint, including after replacement.
+    tied = Servo.Router([a, r.endpoints[3]], ReentrantLock())
+    @test Servo.matchroute(tied, :GET, segs)[1] === a
+    @test_logs (:warn, r"replacing") Servo.register!(tied, :GET, "/v1/teams/{newid}/info", req -> "ok"; auth)
+    @test Servo.matchroute(tied, :GET, segs)[2] == Dict(:newid => "7")
+    @test empty!(r) === r
+    @test Servo.matchroute(r, :GET, segs) === nothing
+    @test isempty(Servo.allowedmethods(r, segs))
+    @test Servo.matchroute(copied, :GET, segs)[2] == Dict(:team => "7")
+    again = add(:GET, "/v1/teams/{id}/info")
+    @test Servo.matchroute(r, :GET, segs)[1] === again
+end
+
+@testset "the index finds what a scan of every endpoint finds" begin
+    r = Servo.Router()
+    auth = Servo.Public()
+    handler = req -> "ok"
+    # Every pattern of up to three segments built from two literals, a capture
+    # and a wildcard, with and without a catch-all tail. A capture and a
+    # wildcard have the same shape, so many registrations replace an endpoint.
+    # POST only gets the patterns with an even number of leading segments, so
+    # some paths match under GET alone.
+    @test_logs match_mode=:any (:warn, r"replacing") begin
+        for len in 0:3, choice in Iterators.product(ntuple(_ -> 1:4, len)...), tail in ("", "/**")
+            parts = [("a", "b", "{x$i}", "*")[c] for (i, c) in enumerate(choice)]
+            path = "/" * join(parts, "/") * tail
+            Servo.register!(r, :GET, path, handler; auth)
+            iseven(len) && Servo.register!(r, :POST, path, handler; auth)
+        end
+    end
+    @test length(r.endpoints) == 100
+
+    # The most specific pattern for the method and every method with a matching
+    # pattern, found by checking each endpoint in turn.
+    function scan(method, segs)
+        best = nothing
+        methods = String[]
+        for ep in r.endpoints
+            Servo.matches(ep.segments, segs) || continue
+            String(ep.method) in methods || push!(methods, String(ep.method))
+            if ep.method == method && (best === nothing || Servo.morespecific(ep.segments, best.segments))
+                best = ep
+            end
+        end
+        "GET" in methods && push!(methods, "HEAD")
+        return best === nothing ? (isempty(methods) ? nothing : :method_not_allowed) : best, sort!(methods)
+    end
+    differing = String[]
+    for len in 0:4, choice in Iterators.product(ntuple(_ -> ("a", "b", "c"), len)...), method in (:GET, :POST, :DELETE)
+        segs = String[choice...]
+        want, methods = scan(method, segs)
+        got = Servo.matchroute(r, method, segs)
+        (got isa Tuple ? got[1] : got) === want && Servo.allowedmethods(r, segs) == methods ||
+            push!(differing, "$method /" * join(segs, "/"))
+    end
+    @test isempty(differing)
+end
+
 @testset "raw handlers" begin
     r = Servo.Router()
 
