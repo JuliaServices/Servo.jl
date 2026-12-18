@@ -169,7 +169,7 @@ second route with the same *match shape* (`/users/{id}` vs `/users/*`) replaces
 the first with a warning. Each route with literals is indexed under one
 literal and its segment position. Registration chooses the shortest candidate
 list at that time. Patterns without literals are always candidates. Matching
-still checks the entire pattern and breaks ties by registration order. The
+checks the entire pattern and breaks ties by registration order. The
 ordered `Vector{Endpoint}` remains available for introspection. Update routes
 through `register!` and `empty!` so the index stays in sync.
 

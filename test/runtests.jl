@@ -297,6 +297,51 @@ end
     @test Servo.matchroute(r, :GET, segs)[1] === again
 end
 
+@testset "the index finds what a scan of every endpoint finds" begin
+    r = Servo.Router()
+    auth = Servo.Public()
+    handler = req -> "ok"
+    # Every pattern of up to three segments built from two literals, a capture
+    # and a wildcard, with and without a catch-all tail. A capture and a
+    # wildcard have the same shape, so many registrations replace an endpoint.
+    # POST only gets the patterns with an even number of leading segments, so
+    # some paths match under GET alone.
+    @test_logs match_mode=:any (:warn, r"replacing") begin
+        for len in 0:3, choice in Iterators.product(ntuple(_ -> 1:4, len)...), tail in ("", "/**")
+            parts = [("a", "b", "{x$i}", "*")[c] for (i, c) in enumerate(choice)]
+            path = "/" * join(parts, "/") * tail
+            Servo.register!(r, :GET, path, handler; auth)
+            iseven(len) && Servo.register!(r, :POST, path, handler; auth)
+        end
+    end
+    @test length(r.endpoints) == 100
+
+    # The most specific pattern for the method and every method with a matching
+    # pattern, found by checking each endpoint in turn.
+    function scan(method, segs)
+        best = nothing
+        methods = String[]
+        for ep in r.endpoints
+            Servo.matches(ep.segments, segs) || continue
+            String(ep.method) in methods || push!(methods, String(ep.method))
+            if ep.method == method && (best === nothing || Servo.morespecific(ep.segments, best.segments))
+                best = ep
+            end
+        end
+        "GET" in methods && push!(methods, "HEAD")
+        return best === nothing ? (isempty(methods) ? nothing : :method_not_allowed) : best, sort!(methods)
+    end
+    differing = String[]
+    for len in 0:4, choice in Iterators.product(ntuple(_ -> ("a", "b", "c"), len)...), method in (:GET, :POST, :DELETE)
+        segs = String[choice...]
+        want, methods = scan(method, segs)
+        got = Servo.matchroute(r, method, segs)
+        (got isa Tuple ? got[1] : got) === want && Servo.allowedmethods(r, segs) == methods ||
+            push!(differing, "$method /" * join(segs, "/"))
+    end
+    @test isempty(differing)
+end
+
 @testset "raw handlers" begin
     r = Servo.Router()
 

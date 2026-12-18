@@ -11,6 +11,9 @@ its patterns as read-only when inspecting it.
 struct Router
     endpoints::Vector{Endpoint}
     lock::ReentrantLock
+    # An index into `endpoints`: `literals[pos][text]` lists the routes filed
+    # under the literal `text` at segment `pos`, and `fallback` lists the routes
+    # with no literal segment. Each route is in exactly one list.
     literals::Vector{Dict{String,Vector{Int}}}
     fallback::Vector{Int}
 
@@ -50,9 +53,18 @@ end
 literalkey(s::Segment) = s.kind === :literal ? s.text : nothing
 literalkey(s::AbstractString) = s
 
+# The list for a literal that no route has at that position. Never add to it.
+# Giving a missing list the same type as a real one keeps the walk in
+# `candidates` free of allocations.
+const NOCANDIDATES = Int[]
+
+# The indices of the endpoints that can match `segs` (a request path's segments,
+# or a pattern's segments when looking for a route to replace): the routes filed
+# under the literal at each position of `segs`, plus every route without a
+# literal. Callers still check each candidate against the whole pattern.
 function candidates(r::Router, segs)
     positions = 0:min(length(r.literals), length(segs))
-    buckets = (i == 0 ? r.fallback : get(r.literals[i], literalkey(segs[i]), ()) for i in positions)
+    buckets = (i == 0 ? r.fallback : get(r.literals[i], literalkey(segs[i]), NOCANDIDATES) for i in positions)
     return Iterators.flatten(buckets)
 end
 
@@ -242,13 +254,15 @@ end
 segrank(s::Segment) = s.kind === :literal ? 2 : s.kind === :catchall ? 0 : 1
 
 # `a` is more specific than `b`, both having matched the same path: leftmost
-# rank difference decides (positions past a catch-all-terminated pattern rank 0)
+# rank difference decides (positions past a catch-all-terminated pattern rank 0).
+# On a full tie the earlier registration wins: pass `earlier = true` when `a` was
+# registered before `b`. Candidates come from several index lists, so they can
+# arrive out of registration order.
 function morespecific(a::Vector{Segment}, b::Vector{Segment}, earlier::Bool=false)
     for i in 1:max(length(a), length(b))
         ra = i <= length(a) ? segrank(a[i]) : 0
         rb = i <= length(b) ? segrank(b[i]) : 0
         ra == rb || return ra > rb
     end
-    # Candidates from different buckets can arrive out of registration order.
     return earlier
 end
