@@ -126,11 +126,13 @@ explicitly (`auth=Servo.Public()` gets the default rate limiting under `run!`,
 like any public endpoint).
 """
 # the `where {F}` forces specialization on the handler (bare `::Function` args
-# de-specialize), and RawFn carries that concrete type through the kwargs
+# de-specialize); everything that does not depend on `F` is in `endpoint_metadata`
 function register!(r::Router, method::Union{Symbol, AbstractString}, path::AbstractString, handler::F;
                    auth=nothing, name::AbstractString="", format::Format=TextFormat()) where {F}
     m = method isa Symbol ? method : Symbol(uppercase(String(method)))
-    return register!(r, _endpoint(m, path, handler, nothing; rawhandler=RawFn(handler), auth, name, format))
+    nm, segments, params = endpoint_metadata(m, path, nothing, auth, name, format)
+    h = HandlerFn(RawHandler(nm, RawFn(handler), auth, format))
+    return register!(r, Endpoint(nm, m, String(path), segments, params, handler, nothing, nothing, auth, format, h))
 end
 register!(method::Union{Symbol, AbstractString}, path::AbstractString, handler; kw...) =
     register!(ROUTER, method, path, handler; kw...)
@@ -167,22 +169,25 @@ function matchroute(r::Router, method::Symbol, segs::AbstractVector{<:AbstractSt
 end
 
 function _matchroute(r::Router, method::Symbol, segs::AbstractVector{<:AbstractString})
-    best = nothing
-    bestindex = 0
+    # The index of the best endpoint so far, or 0. An index, unlike an optional
+    # `Endpoint`, needs no heap allocation when a better match replaces it.
+    best = 0
     pathmatched = false
     for i in candidates(r, segs)
         ep = r.endpoints[i]
         matches(ep.segments, segs) || continue
         if ep.method != method
             pathmatched = true
-        elseif best === nothing || morespecific(ep.segments, best.segments, i < bestindex)
-            best = ep
-            bestindex = i
+        elseif best == 0 || morespecific(ep.segments, r.endpoints[best].segments, i < best)
+            best = i
         end
     end
     # Only materialize captures for the winning route. Method mismatches
     # and less specific patterns do not need a dictionary or joined path.
-    best === nothing || return (best, captureparams(best.segments, segs))
+    if best != 0
+        ep = r.endpoints[best]
+        return (ep, captureparams(ep.segments, segs))
+    end
     return pathmatched ? :method_not_allowed : nothing
 end
 
@@ -213,16 +218,11 @@ function matches(pattern::Vector{Segment}, segs::AbstractVector{<:AbstractString
     else
         length(segs) == n || return false
     end
-    # Reject unmatched literals before allocating captured parameters.
     for i in 1:n
         p = pattern[i]
         p.kind === :literal && p.text != segs[i] && return false
     end
     return true
-end
-
-function matchsegments(pattern::Vector{Segment}, segs::AbstractVector{<:AbstractString})
-    return matches(pattern, segs) ? captureparams(pattern, segs) : nothing
 end
 
 function captureparams(pattern::Vector{Segment}, segs::AbstractVector{<:AbstractString})
