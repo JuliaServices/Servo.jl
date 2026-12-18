@@ -141,13 +141,28 @@ end
     @test Set(ep.method for ep in r.endpoints) == Set([:GET, :PUT])
 end
 
-@testset "unmatched route allocations" begin
-    pattern = Servo.parsepattern("/{id}/details")
-    missing = ["42", "other"]
-    @test Servo.matchsegments(pattern, missing) === nothing
-    Servo.matchsegments(pattern, missing)
-    @test (@allocated Servo.matchsegments(pattern, missing)) <= 64
-    @test Servo.matchsegments(pattern, ["42", "details"]) == Dict(:id => "42")
+@testset "route lookup allocations" begin
+    auth = Servo.Public()
+    handler = req -> "ok"
+    alone = Servo.Router()
+    Servo.register!(alone, :GET, "/items/{id}", handler; auth)
+    shared = Servo.Router()
+    for method in (:GET, :PUT, :DELETE)
+        Servo.register!(shared, method, "/items/{id}", handler; auth)
+    end
+    Servo.register!(shared, :GET, "/items/{rest...}", handler; auth)
+    segs = ["items", "42"]
+    @test Servo.matchroute(shared, :GET, segs) == (shared.endpoints[1], Dict(:id => "42"))
+    @test Servo.matchroute(shared, :GET, ["other"]) === nothing
+    allocated(r, method, segs=segs) = @allocated Servo.matchroute(r, method, segs)
+    allocated(alone, :GET); allocated(alone, :PUT); allocated(shared, :GET); allocated(shared, :POST)
+    allocated(shared, :GET, ["other"])
+    # Captures are built once, for the endpoint that wins. Other endpoints that
+    # match the path add nothing, and a 404 or a 405 builds none.
+    @test allocated(shared, :GET) <= allocated(alone, :GET)
+    @test allocated(shared, :POST) == 0
+    @test allocated(alone, :PUT) == 0
+    @test allocated(shared, :GET, ["other"]) == 0
 end
 
 @testset "wildcards & catch-alls" begin

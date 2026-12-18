@@ -145,9 +145,14 @@ struct RawFn{F}
     f::F
 end
 
-# Path parsing and validation are independent of the handler. Keep one copy
-# of this work when compiling applications with many distinct handlers.
-@noinline function endpoint_metadata(method, path, params, auth, name, format)
+# Check an endpoint's method, auth and format, parse its path, and return its
+# display name, path segments and params. None of this depends on the type of the
+# target or handler, so it is never inlined: a program with hundreds of endpoints
+# compiles it once, not once per handler type. Pass `params = nothing` for a raw
+# route, which binds no arguments: its params then list the path's captures.
+@noinline function endpoint_metadata(method::Symbol, path::AbstractString,
+                                     params::Union{Nothing, Vector{Param}}, auth,
+                                     name::AbstractString, format::Format)
     auth === nothing && throw(ArgumentError(
         "endpoint `$method $path` does not declare an auth scheme: pass `auth=Servo.Public()` " *
         "to explicitly expose it without authentication, or provide a `Servo.AuthScheme`"))
@@ -158,7 +163,6 @@ end
     checkformat(format)
     segments = parsepattern(path)
     if params === nothing
-        # A raw route advertises the path parameters it captures for introspection.
         params = Param[Param(s, String, :path) for s in placeholdersyms(segments)]
     else
         validateparams(method, path, segments, params)
@@ -171,11 +175,6 @@ function Endpoint(; method::Symbol, path::AbstractString, target,
                     params::Vector{Param}=Param[], auth=nothing, binder=nothing,
                     rawhandler=nothing, name::AbstractString="", format::Format=JSONFormat(),
                     returns=nothing)
-    return _endpoint(method, path, target, params; auth, binder, rawhandler, name, format, returns)
-end
-
-function _endpoint(method::Symbol, path::AbstractString, target, params;
-                   auth, binder=nothing, rawhandler=nothing, name, format, returns=nothing)
     nm, segments, params = endpoint_metadata(method, path, params, auth, name, format)
     if rawhandler !== nothing
         binder === nothing || throw(ArgumentError(
