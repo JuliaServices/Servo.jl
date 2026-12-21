@@ -36,6 +36,12 @@
     g2 = handler(HTTP.Request("GET", "/empty-cl-header"))
     @test g2.content_length == 0
 
+    missing = Servo.httphandler(r; onerror=(_, _, _) ->
+        Servo.Response(404; headers=["Content-Length" => "23"]))
+    @test missing(HTTP.Request("HEAD", "/not-found")).content_length == 23
+    @test missing(HTTP.Request("GET", "/not-found")).content_length == 0
+    @test handler(HTTP.Request("HEAD", "/binary-error")).content_length == 4
+
     # Binary HTTPError body passes through verbatim.
     err_resp = handler(HTTP.Request("GET", "/binary-error"))
     @test err_resp isa Servo.HTTPResponse
@@ -64,7 +70,9 @@
     # CORSHandler deduplicates Vary: Origin case-insensitively and respects Vary: *.
     origin_hdr = ["Origin" => "https://app.example.com"]
     for (existing_vary, expected_vary) in (
+        ("", "Origin"),
         ("Origin", "Origin"),
+        ("Accept-Language, ORIGIN", "Accept-Language, ORIGIN"),
         ("origin", "origin"),
         ("Accept-Encoding, Origin", "Accept-Encoding, Origin"),
         ("Accept-Encoding, origin", "Accept-Encoding, origin"),
@@ -89,4 +97,11 @@
     tokens = [strip(tok) for v in HTTP.headers(resp, "Vary") for tok in split(v, ',')]
     @test count(t -> lowercase(t) == "origin", tokens) == 1
     @test "Accept-Encoding" in tokens
+
+    # Non-contiguous Vary fields may include other cache dimensions.
+    headers = ["Vary" => "Accept-Encoding", "X-Test" => "1", "Vary" => "Accept-Language"]
+    cors = Servo.cors_middleware(req -> HTTP.Response(200, headers, "ok"), ["https://app.example.com"])
+    denied = cors(HTTP.Request("GET", "/", ["Origin" => "https://other.example.com"]))
+    @test HTTP.header(denied, "Vary") == "Accept-Encoding, Accept-Language, Origin"
+    @test !HTTP.hasheader(denied, "Access-Control-Allow-Origin")
 end

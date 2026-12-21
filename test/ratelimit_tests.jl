@@ -88,12 +88,12 @@
     # Hard key cap bounds memory under high-cardinality floods
     bounded = Servo.RateLimiter(; rps=1.0, burst=2.0, max_keys=3)
     @test lock(bounded.lock) do
-        Servo._allow!(bounded, ("ep", "a"), 10.0) &&
+        Servo._allow!(bounded, ("ep", "a"), 10.75) &&
         Servo._allow!(bounded, ("ep", "b"), 11.0) &&
         Servo._allow!(bounded, ("ep", "c"), 12.0)
     end
     @test length(bounded.buckets) == 3
-    # Active flood at t=12.5: none expired yet, so oldest ("a") is evicted
+    # All keys are still active. The oldest key is evicted at capacity.
     @test lock(bounded.lock) do
         Servo._allow!(bounded, ("ep", "d"), 12.5)
     end
@@ -108,6 +108,23 @@
     end
     @test length(bounded.buckets) == 1
     @test haskey(bounded.buckets, ("ep", "e"))
+
+    # Updates at the same timestamp must still preserve access order.
+    limited = Servo.RateLimiter(; rps=0, burst=2, max_keys=2)
+    a, b, c = ("ep", "a"), ("ep", "b"), ("ep", "c")
+    @test at(limited, a, 0) && at(limited, b, 0) && at(limited, a, 0)
+    @test Servo.allow!(limited, c, 0)
+    @test !haskey(limited.buckets, c)
+    @test at(limited, c, 0)
+    @test !haskey(limited.buckets, b)
+    @test !at(limited, a, 0)
+    @test at(limited, b, 0)
+    @test !haskey(limited.buckets, c)
+
+    single = Servo.RateLimiter(; max_keys=1, rps=0, burst=1)
+    @test all(k -> Servo.allow!(single, ("ep", string(k))), 1:10_000)
+    @test length(single.buckets) == 1
+    @test !Servo.allow!(single, ("ep", "10000"))
 end
 
 @testset "IPv6 clients share one bucket per /64" begin

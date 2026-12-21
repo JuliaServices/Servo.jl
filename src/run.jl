@@ -37,7 +37,7 @@ Config keys read here:
   uses the connection's peer address. Behind a proxy, set it, or every client
   shares one bucket. Only name a header your proxy overwrites, since clients
   can send any header themselves.
-- `public_ratelimit_rps` / `public_ratelimit_burst`: see [`Servo.RateLimiter`](@ref).
+- `public_ratelimit_rps` / `public_ratelimit_burst` / `public_ratelimit_max_keys`: see [`Servo.RateLimiter`](@ref).
 
 Keywords: `router=Servo.ROUTER`, `host="0.0.0.0"`, `port=nothing` (falls back to
 the `port` config key, then 8080), `configdir=nothing`, `configs=Dict()`,
@@ -63,7 +63,8 @@ function run!(name::AbstractString="Servo", profile::AbstractString="";
     p = port === nothing ? config("port", 8080) : Int(port)
     PUBLIC_RATE_LIMITER[] = RateLimiter(;
         rps=config("public_ratelimit_rps", 5.0),
-        burst=config("public_ratelimit_burst", 20.0))
+        burst=config("public_ratelimit_burst", 20.0),
+        max_keys=config("public_ratelimit_max_keys", 0))
     builtins && registerbuiltins!(router)
     CLIENT_IP_HEADER[] = config("client_ip_header", "")
     origins = config("cors_origins", nothing)

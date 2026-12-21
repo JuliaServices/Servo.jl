@@ -168,7 +168,7 @@ an abstractly typed `HTTP.Response` (e.g. from a function declared
 `::HTTP.Response`) costs a dynamic dispatch.
 """
 function httphandler(router::Router; onerror::E=nothing) where {E}
-    return function(req::HTTP.Request)
+    function respond(req::HTTP.Request)
         ep = nothing
         try
             path, _ = splittarget(req.target)
@@ -180,19 +180,16 @@ function httphandler(router::Router; onerror::E=nothing) where {E}
                 headers=["Allow" => join(allowedmethods(router, segments), ", ")]))
             ep, pathparams = m
             resp = handle(ep, pathparams, req)
-            resp isa NativeResponse || return _finalize_head_content_length!(req, httpresponse(resp))
+            resp isa NativeResponse || return httpresponse(resp)
             native = resp.response::HTTP.Response{StreamBody}
             # HTTP.jl's stream server reads a body to its end even for HEAD,
             # and an endless stream (SSE) has no end: close it up front.
-            if req.method == "HEAD"
-                HTTP.body_close!(native.body)
-                _finalize_head_content_length!(req, native)
-            end
+            req.method == "HEAD" && HTTP.body_close!(native.body)
             return native
         catch e
             if onerror !== nothing
                 r = onerror(e, ep, req)
-                r === nothing || return _finalize_head_content_length!(req, httpresponse(r::Response))
+                r === nothing || return httpresponse(r::Response)
             end
             # Narrow the catch value before reading its fields. A catch value
             # has type Any, so passing it through a generic error-mapping helper
@@ -200,25 +197,24 @@ function httphandler(router::Router; onerror::E=nothing) where {E}
             # These branches preserve the public policy and keep the transport
             # statically callable under JuliaC --trim.
             if e isa HTTPError
-                return _finalize_head_content_length!(req, errorresponse(ep, e))
+                return errorresponse(ep, e)
             elseif e isa ArgumentError
-                return _finalize_head_content_length!(req, errorresponse(ep, HTTPError(400, argmsg(e))))
+                return errorresponse(ep, HTTPError(400, argmsg(e)))
             end
             @error "unhandled exception in endpoint $(ep === nothing ? "<unmatched>" : ep.name)" exception=(e, catch_backtrace())
-            return _finalize_head_content_length!(req, errorresponse(ep, HTTPError(500, "internal server error")))
+            return errorresponse(ep, HTTPError(500, "internal server error"))
         end
     end
-end
-
-# Preserve explicit positive Content-Length on empty-body HEAD responses.
-# `HTTP.Response(status, UInt8[]; headers)` initializes `content_length = 0`,
-# which makes HTTP.jl emit `Content-Length: 0` on the wire unless restored.
-@inline function _finalize_head_content_length!(req::HTTP.Request, res::R) where {R <: HTTP.Response}
-    if req.method == "HEAD" && res.content_length == 0
-        cl = tryparse(Int64, strip(HTTP.header(res.headers, "Content-Length", "")))
-        cl !== nothing && cl > 0 && (res.content_length = cl)
+    return function(req::HTTP.Request)
+        res = respond(req)
+        # An empty buffered body gives HTTP.jl a length of zero. On HEAD the
+        # declared length describes the GET representation, including errors.
+        if req.method == "HEAD" && res.content_length == 0
+            len = tryparse(Int64, strip(HTTP.header(res.headers, "Content-Length", "")))
+            len !== nothing && len > 0 && (res.content_length = len)
+        end
+        return res
     end
-    return res
 end
 
 # Branch on the body union so each HTTP.Response constructor call is concrete,
@@ -330,20 +326,12 @@ function errorresponse(ep::Union{Endpoint, Nothing}, e::HTTPError)
 end
 
 function _ensure_vary_origin!(headers)
-    vary_values = HTTP.headers(headers, "Vary")
-    for v in vary_values
-        for part in split(v, ',')
-            tok = lowercase(strip(part))
-            (tok == "origin" || tok == "*") && return nothing
-        end
-    end
-    if isempty(vary_values)
-        HTTP.setheader(headers, "Vary" => "Origin")
-    elseif length(vary_values) == 1
-        HTTP.setheader(headers, "Vary" => vary_values[1] * ", Origin")
-    else
-        HTTP.setheader(headers, "Vary" => join(vary_values, ", ") * ", Origin")
-    end
+    HTTP.headercontains(headers, "Vary", "Origin") && return
+    HTTP.headercontains(headers, "Vary", "*") && return
+    values = HTTP.headers(headers, "Vary")
+    filter!(!isempty, values)
+    push!(values, "Origin")
+    HTTP.setheader(headers, "Vary" => join(values, ", "))
     return nothing
 end
 
