@@ -65,6 +65,49 @@
     notify(start)
     @test count(identity, fetch.(tasks)) == 64
     @test !Servo.allow!(rl, key)
+
+    # Validation and weighted cost support
+    @test_throws ArgumentError Servo.RateLimiter(; max_keys=-1)
+    rl = Servo.RateLimiter(; rps=1.0, burst=5.0)
+    for bad_cost in (-1.0, Inf, -Inf, NaN)
+        @test_throws ArgumentError Servo.allow!(rl, key, bad_cost)
+    end
+    # Request exceeding burst fails without creating a bucket
+    @test !Servo.allow!(rl, ("endpoint", "too-expensive"), 6.0)
+    @test !haskey(rl.buckets, ("endpoint", "too-expensive"))
+    @test lock(rl.lock) do
+        Servo._allow!(rl, ("endpoint", "weighted"), 100.0, 2.5)
+    end
+    @test lock(rl.lock) do
+        Servo._allow!(rl, ("endpoint", "weighted"), 100.0, 2.5)
+    end
+    @test !lock(rl.lock) do
+        Servo._allow!(rl, ("endpoint", "weighted"), 100.0, 0.5)
+    end
+
+    # Hard key cap bounds memory under high-cardinality floods
+    bounded = Servo.RateLimiter(; rps=1.0, burst=2.0, max_keys=3)
+    @test lock(bounded.lock) do
+        Servo._allow!(bounded, ("ep", "a"), 10.0) &&
+        Servo._allow!(bounded, ("ep", "b"), 11.0) &&
+        Servo._allow!(bounded, ("ep", "c"), 12.0)
+    end
+    @test length(bounded.buckets) == 3
+    # Active flood at t=12.5: none expired yet, so oldest ("a") is evicted
+    @test lock(bounded.lock) do
+        Servo._allow!(bounded, ("ep", "d"), 12.5)
+    end
+    @test length(bounded.buckets) == 3
+    @test !haskey(bounded.buckets, ("ep", "a"))
+    @test haskey(bounded.buckets, ("ep", "b"))
+    @test haskey(bounded.buckets, ("ep", "c"))
+    @test haskey(bounded.buckets, ("ep", "d"))
+    # Idle sweep happens before oldest eviction when buckets have refilled
+    @test lock(bounded.lock) do
+        Servo._allow!(bounded, ("ep", "e"), 20.0)
+    end
+    @test length(bounded.buckets) == 1
+    @test haskey(bounded.buckets, ("ep", "e"))
 end
 
 @testset "IPv6 clients share one bucket per /64" begin

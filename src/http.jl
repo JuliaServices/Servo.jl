@@ -180,16 +180,19 @@ function httphandler(router::Router; onerror::E=nothing) where {E}
                 headers=["Allow" => join(allowedmethods(router, segments), ", ")]))
             ep, pathparams = m
             resp = handle(ep, pathparams, req)
-            resp isa NativeResponse || return httpresponse(resp)
+            resp isa NativeResponse || return _finalize_head_content_length!(req, httpresponse(resp))
             native = resp.response::HTTP.Response{StreamBody}
             # HTTP.jl's stream server reads a body to its end even for HEAD,
             # and an endless stream (SSE) has no end: close it up front.
-            req.method == "HEAD" && HTTP.body_close!(native.body)
+            if req.method == "HEAD"
+                HTTP.body_close!(native.body)
+                _finalize_head_content_length!(req, native)
+            end
             return native
         catch e
             if onerror !== nothing
                 r = onerror(e, ep, req)
-                r === nothing || return httpresponse(r::Response)
+                r === nothing || return _finalize_head_content_length!(req, httpresponse(r::Response))
             end
             # Narrow the catch value before reading its fields. A catch value
             # has type Any, so passing it through a generic error-mapping helper
@@ -197,14 +200,25 @@ function httphandler(router::Router; onerror::E=nothing) where {E}
             # These branches preserve the public policy and keep the transport
             # statically callable under JuliaC --trim.
             if e isa HTTPError
-                return errorresponse(ep, e)
+                return _finalize_head_content_length!(req, errorresponse(ep, e))
             elseif e isa ArgumentError
-                return errorresponse(ep, HTTPError(400, argmsg(e)))
+                return _finalize_head_content_length!(req, errorresponse(ep, HTTPError(400, argmsg(e))))
             end
             @error "unhandled exception in endpoint $(ep === nothing ? "<unmatched>" : ep.name)" exception=(e, catch_backtrace())
-            return errorresponse(ep, HTTPError(500, "internal server error"))
+            return _finalize_head_content_length!(req, errorresponse(ep, HTTPError(500, "internal server error")))
         end
     end
+end
+
+# Preserve explicit positive Content-Length on empty-body HEAD responses.
+# `HTTP.Response(status, UInt8[]; headers)` initializes `content_length = 0`,
+# which makes HTTP.jl emit `Content-Length: 0` on the wire unless restored.
+@inline function _finalize_head_content_length!(req::HTTP.Request, res::R) where {R <: HTTP.Response}
+    if req.method == "HEAD" && res.content_length == 0
+        cl = tryparse(Int64, strip(HTTP.header(res.headers, "Content-Length", "")))
+        cl !== nothing && cl > 0 && (res.content_length = cl)
+    end
+    return res
 end
 
 # Branch on the body union so each HTTP.Response constructor call is concrete,
@@ -228,7 +242,14 @@ function toresponse(::Format, r::HTTP.Response)
         b isa HTTP.EmptyBody ? UInt8[] :
         b isa HTTP.BytesBody ? (b.data isa Vector{UInt8} ? b.data : Vector{UInt8}(b.data)) :
         nothing
-    body === nothing || return Response(r.status, body; headers=r.headers)
+    if body !== nothing
+        headers = r.headers
+        if isempty(body) && r.content_length > 0 && isempty(HTTP.header(headers, "Content-Length", ""))
+            headers = copy(headers)
+            push!(headers, "Content-Length" => string(r.content_length))
+        end
+        return Response(r.status, body; headers)
+    end
     resp = HTTP.Response(r.status, StreamBody(b); reason=r.reason, headers=r.headers,
         trailers=r.trailers, content_length=r.content_length,
         proto_major=r.proto_major, proto_minor=r.proto_minor, close=r.close)
@@ -271,25 +292,59 @@ HTTP.body_read!(s::StreamBody, dst::Vector{UInt8}) =
 HTTP.body_close!(s::StreamBody) = GC.@preserve s ccall(s.close, Cvoid, (Ptr{Cvoid},), s.objptr)
 HTTP.body_closed(s::StreamBody) = GC.@preserve s ccall(s.closed, Bool, (Ptr{Cvoid},), s.objptr)
 
+"""
+    Servo.HTTPResponse
+
+The closed union of concrete `HTTP.Response` types returned by
+[`Servo.httphandler`](@ref) and Servo's HTTP middleware (`String`,
+`Vector{UInt8}`, and [`Servo.StreamBody`](@ref)). Middleware chains targeting
+`juliac --trim=safe` can annotate or narrow their return type to
+`Servo.HTTPResponse` so HTTP.jl's write path stays statically dispatched.
+"""
+const HTTPResponse = Union{
+    HTTP.Response{String},
+    HTTP.Response{Vector{UInt8}},
+    HTTP.Response{StreamBody},
+}
+
 function errorresponse(ep::Union{Endpoint, Nothing}, e::HTTPError)
     status, message = e.status, e.message
     headers = Pair{String, String}["Content-Type" =>
         ep === nothing ? "text/plain; charset=utf-8" : mime(ep.format)]
-    if e.body !== nothing
-        body = e.body
+    ebody = e.body
+    body::Union{String, Vector{UInt8}} = if ebody !== nothing
+        ebody
     elseif ep !== nothing
-        body = try
+        try
             errorbody(ep.format, message, status)
         catch
             message
         end
     else
-        body = message
+        message
     end
     # app headers replace defaults of the same name and may repeat (Set-Cookie)
     filter!(d -> !any(h -> lowercase(h.first) == lowercase(d.first), e.headers), headers)
     append!(headers, e.headers)
     return httpresponse(Response(status, body; headers))
+end
+
+function _ensure_vary_origin!(headers)
+    vary_values = HTTP.headers(headers, "Vary")
+    for v in vary_values
+        for part in split(v, ',')
+            tok = lowercase(strip(part))
+            (tok == "origin" || tok == "*") && return nothing
+        end
+    end
+    if isempty(vary_values)
+        HTTP.setheader(headers, "Vary" => "Origin")
+    elseif length(vary_values) == 1
+        HTTP.setheader(headers, "Vary" => vary_values[1] * ", Origin")
+    else
+        HTTP.setheader(headers, "Vary" => join(vary_values, ", ") * ", Origin")
+    end
+    return nothing
 end
 
 const CORS_ALLOW_HEADERS = "Origin, X-Requested-With, Content-Type, Accept, Authorization"
@@ -330,8 +385,7 @@ function (h::CORSHandler)(req::HTTP.Request)
     else
         # The response depends on Origin even when it is denied, so shared
         # caches must not reuse it across origins.
-        vary = HTTP.header(resp.headers, "Vary", "")
-        HTTP.setheader(resp.headers, "Vary" => isempty(vary) ? "Origin" : vary * ", Origin")
+        _ensure_vary_origin!(resp.headers)
         origin = HTTP.header(req.headers, "Origin", "")
         (isempty(origin) || !(origin in origins)) && return resp
         HTTP.setheader(resp.headers, "Access-Control-Allow-Origin" => origin)

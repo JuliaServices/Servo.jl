@@ -35,6 +35,11 @@ function @main(args::Vector{String})::Cint
     for _ in 1:burst+2
         accepted += Servo.allow!(rl, ("endpoint", "1"))
     end
+    bounded = Servo.RateLimiter(; rps=1.0, burst=4.0, max_keys=4)
+    for i in 1:10
+        Servo.allow!(bounded, ("endpoint", string(i)), 2.0) || return 1
+    end
+    length(bounded.buckets) <= 4 || return 1
     return accepted == expected && length(rl.buckets) == nkeys && cleanup_count(nkeys) == 1 ? 0 : 1
 end
 
