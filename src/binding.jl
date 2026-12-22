@@ -147,6 +147,7 @@ function checkauth(name::String, auth::AuthScheme, call::HandlerCall)
 end
 
 toresponse(::Format, r::Response) = r
+toresponse(::Format, r::NativeResponse) = r
 toresponse(::Format, ::Nothing) = Response(204)
 toresponse(fmt::Format, result) =
     Response(200, serialize(fmt, result); headers=["Content-Type" => mime(fmt)])
