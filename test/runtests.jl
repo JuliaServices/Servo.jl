@@ -1127,6 +1127,62 @@ end
     empty!(Servo.CONFIG)
 end
 
+@testset "routepath and fromhttp" begin
+    @test Servo.routepath("/") == "/"
+    @test Servo.routepath("///?x=1") == "/"
+    @test Servo.routepath("/%76%31//users?x=1") == "/v1/users"
+    @test Servo.routepath("/v1/items/a%2Fb/c/") == "/v1/items/a%2Fb/c"
+
+    # fromhttp handles abstractly-typed HTTP.Response values across standard bodies + StreamBody.
+    abstract_resp(kind::Int)::HTTP.Response =
+        kind == 1 ? HTTP.Response(200, ["X-K" => "1"], "hello") :
+        kind == 2 ? HTTP.Response(201, UInt8[0x6f, 0x6b]) :
+        kind == 3 ? HTTP.Response(204) :
+        kind == 4 ? HTTP.Response(200, HTTP.BytesBody(UInt8[0x41, 0x42])) :
+        kind == 5 ? HTTP.Response(200, HTTP.BytesBody(codeunits("str"))) :
+        kind == 6 ? HTTP.Response(200, HTTP.EmptyBody(); headers=["Content-Type" => "text/plain"], content_length=Int64(42)) :
+        kind == 7 ? HTTP.Response(200, HTTP.SSEStream()) :
+        HTTP.Response(200, Servo.StreamBody(HTTP.SSEStream()))
+
+    r1 = Servo.fromhttp(abstract_resp(1))
+    @test r1 isa Servo.Response && r1.status == 200 && r1.body == "hello" && Servo.header(r1, "X-K") == "1"
+    r2 = Servo.fromhttp(abstract_resp(2))
+    @test r2 isa Servo.Response && r2.status == 201 && r2.body == UInt8[0x6f, 0x6b]
+    r3 = Servo.fromhttp(abstract_resp(3))
+    @test r3 isa Servo.Response && r3.status == 204 && isempty(r3.body)
+    r4 = Servo.fromhttp(abstract_resp(4))
+    @test r4 isa Servo.Response && r4.body == UInt8[0x41, 0x42]
+    r5 = Servo.fromhttp(abstract_resp(5))
+    @test r5 isa Servo.Response && r5.body == "str"
+    r6 = Servo.fromhttp(abstract_resp(6))
+    @test r6 isa Servo.Response && Servo.header(r6, "Content-Length") == "42"
+    r7 = Servo.fromhttp(abstract_resp(7))
+    @test r7 isa Servo.NativeResponse && r7.response isa HTTP.Response{Servo.StreamBody}
+    HTTP.body_close!(r7.response.body)
+    r8 = Servo.fromhttp(abstract_resp(8))
+    @test r8 isa Servo.NativeResponse && r8.response isa HTTP.Response{Servo.StreamBody}
+    HTTP.body_close!(r8.response.body)
+
+    # Raw handler returning Servo.fromhttp(...) passes through toresponse without re-wrapping.
+    router = Servo.Router()
+    Servo.register!(router, :GET, "/abstract/{kind}", function(req::HTTP.Request)
+        k = parse(Int, Servo.pathparams()[:kind])
+        return Servo.fromhttp(abstract_resp(k))
+    end; auth=Servo.Public())
+    handler = Servo.httphandler(router)
+    @test String(handler(HTTP.Request("GET", "/abstract/1")).body) == "hello"
+    @test handler(HTTP.Request("GET", "/abstract/3")).status == 204
+    @test String(handler(HTTP.Request("GET", "/abstract/5")).body) == "str"
+    head_resp = handler(HTTP.Request("HEAD", "/abstract/6"))
+    @test head_resp.content_length == 42
+    # Already-wrapped StreamBody is not double-wrapped by toresponse.
+    sb = Servo.StreamBody(HTTP.SSEStream())
+    raw_sb = HTTP.Response(200, sb)
+    wrapped = Servo.toresponse(Servo.TextFormat(), raw_sb)
+    @test wrapped isa Servo.NativeResponse && wrapped.response === raw_sb
+    HTTP.body_close!(sb)
+end
+
 end # @testset "Servo"
 
 # OpenAPI 1 requires Julia 1.11. CI disables only this optional extension on 1.10.

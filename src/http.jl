@@ -59,6 +59,21 @@ these segments to agree with routing.
 pathsegments(target::AbstractString) =
     String[percentdecode(s) for s in splitsegments(first(splittarget(target)))]
 
+"""
+    Servo.routepath(target) -> String
+
+The canonical path of a request `target` as the router matches it: the query
+and empty segments are dropped, each segment is percent-decoded once, and any
+`/` decoded inside a segment is written back as `%2F` so splitting on `/`
+yields [`Servo.pathsegments`](@ref). For example, `"/%76%31//users?x=1"` gives
+`"/v1/users"`, and `"/a%2Fb/c"` gives `"/a%2Fb/c"`.
+"""
+function routepath(target::AbstractString)::String
+    segs = pathsegments(target)
+    isempty(segs) && return "/"
+    return string("/", join((replace(s, "/" => "%2F") for s in segs), "/"))
+end
+
 """decode a raw query string into ordered key => value pairs"""
 function querypairs(query::AbstractString)
     pairs = Pair{String, String}[]
@@ -228,32 +243,6 @@ function httpresponse(r::Response)
     return HTTP.Response(r.status, body::Vector{UInt8}; headers=r.headers)
 end
 
-# An HTTP.Response returned by a raw handler: buffered bodies become a
-# Servo.Response (without copying a byte vector); any other body is streamed
-# through a StreamBody.
-function toresponse(::Format, r::HTTP.Response)
-    b = r.body
-    body = b isa String ? b :
-        b isa Vector{UInt8} ? b :
-        b isa HTTP.EmptyBody ? UInt8[] :
-        b isa HTTP.BytesBody ? (b.data isa Vector{UInt8} ? b.data : Vector{UInt8}(b.data)) :
-        nothing
-    if body !== nothing
-        headers = r.headers
-        if isempty(body) && r.content_length > 0 && isempty(HTTP.header(headers, "Content-Length", ""))
-            headers = copy(headers)
-            push!(headers, "Content-Length" => string(r.content_length))
-        end
-        return Response(r.status, body; headers)
-    end
-    resp = HTTP.Response(r.status, StreamBody(b); reason=r.reason, headers=r.headers,
-        trailers=r.trailers, content_length=r.content_length,
-        proto_major=r.proto_major, proto_minor=r.proto_minor, close=r.close)
-    # set after construction: a Union-typed keyword makes the call dynamic
-    resp.request = r.request
-    return NativeResponse(resp)
-end
-
 """
     Servo.StreamBody(body::HTTP.AbstractBody)
 
@@ -287,6 +276,65 @@ HTTP.body_read!(s::StreamBody, dst::Vector{UInt8}) =
     GC.@preserve s dst ccall(s.read, Int, (Ptr{Cvoid}, Ptr{Cvoid}), s.objptr, pointer_from_objref(dst))
 HTTP.body_close!(s::StreamBody) = GC.@preserve s ccall(s.close, Cvoid, (Ptr{Cvoid},), s.objptr)
 HTTP.body_closed(s::StreamBody) = GC.@preserve s ccall(s.closed, Bool, (Ptr{Cvoid},), s.objptr)
+
+function _buffered_http_response(r::HTTP.Response, body::Union{String, Vector{UInt8}})
+    headers = r.headers
+    if isempty(body) && r.content_length > 0 && isempty(HTTP.header(headers, "Content-Length", ""))
+        headers = copy(headers)
+        push!(headers, "Content-Length" => string(r.content_length))
+    end
+    return Response(r.status, body; headers)
+end
+
+function _stream_http_response(r::HTTP.Response, body::StreamBody)
+    resp = HTTP.Response(r.status, body; reason=r.reason, headers=r.headers,
+        trailers=r.trailers, content_length=r.content_length,
+        proto_major=r.proto_major, proto_minor=r.proto_minor, close=r.close)
+    # set after construction: a Union-typed keyword makes the call dynamic
+    resp.request = r.request
+    return NativeResponse(resp)
+end
+
+# An HTTP.Response returned by a raw handler: buffered bodies become a
+# Servo.Response (without copying a byte vector or codeunits string); an
+# already-wrapped StreamBody passes straight through; any other body is
+# streamed through a StreamBody.
+function toresponse(::Format, r::HTTP.Response)
+    b = r.body
+    b isa String && return _buffered_http_response(r, b)
+    b isa Vector{UInt8} && return _buffered_http_response(r, b)
+    b isa HTTP.EmptyBody && return _buffered_http_response(r, UInt8[])
+    b isa HTTP.BytesBody{Vector{UInt8}} && return _buffered_http_response(r, b.data)
+    b isa HTTP.BytesBody{Base.CodeUnits{UInt8, String}} && return _buffered_http_response(r, String(b.data))
+    b isa HTTP.BytesBody && return _buffered_http_response(r, Vector{UInt8}(b.data))
+    b isa StreamBody && return NativeResponse(r)
+    return _stream_http_response(r, StreamBody(b))
+end
+
+"""
+    Servo.fromhttp(r::HTTP.Response) -> Union{Servo.Response, Servo.NativeResponse}
+
+Convert an `HTTP.Response` whose concrete body type is not statically known
+(for example, from a raw handler declared `::HTTP.Response` that returns
+several `HTTP.Response` body types) into a `Servo.Response` or
+`Servo.NativeResponse` without dynamic dispatch under `juliac --trim=safe`.
+Handles `String`, `Vector{UInt8}`, `HTTP.EmptyBody`, `HTTP.BytesBody` over
+`Vector{UInt8}` or `Base.CodeUnits{UInt8, String}`, `HTTP.SSEStream`, and
+[`Servo.StreamBody`](@ref). Wrap custom streaming bodies in
+[`Servo.StreamBody`](@ref) before returning them.
+"""
+function fromhttp(@nospecialize(r::HTTP.Response))::Union{Response, NativeResponse}
+    r isa HTTP.Response{String} && return _buffered_http_response(r, r.body)
+    r isa HTTP.Response{Vector{UInt8}} && return _buffered_http_response(r, r.body)
+    r isa HTTP.Response{HTTP.EmptyBody} && return _buffered_http_response(r, UInt8[])
+    r isa HTTP.Response{HTTP.BytesBody{Vector{UInt8}}} &&
+        return _buffered_http_response(r, r.body.data)
+    r isa HTTP.Response{HTTP.BytesBody{Base.CodeUnits{UInt8, String}}} &&
+        return _buffered_http_response(r, String(r.body.data))
+    r isa HTTP.Response{StreamBody} && return NativeResponse(r)
+    r isa HTTP.Response{HTTP.SSEStream} && return _stream_http_response(r, StreamBody(r.body))
+    throw(ArgumentError("unsupported HTTP.Response body type in Servo.fromhttp; wrap custom streaming bodies in Servo.StreamBody"))
+end
 
 """
     Servo.HTTPResponse
