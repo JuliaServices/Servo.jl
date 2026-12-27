@@ -53,8 +53,9 @@ Raw-handler registration — the escape hatch (and the `HTTP.Router` migration
 path) for routes that don't fit the endpoint model: static/file serving, proxies,
 protocol facades (OAuth callbacks, MCP), etc. `handler` is called as
 `handler(request)` with the raw transport request (e.g. an `HTTP.Request`) and
-may return a [`Servo.Response`](@ref), `nothing` (204), or any other value
-(serialized with `format`, 200). Throw [`HTTPError`](@ref) for error statuses.
+may return a [`Servo.Response`](@ref), `nothing` (204), or a value to serialize
+with `format` (200). HTTP handlers can also return an `HTTP.Response` directly
+or via [`Servo.fromhttp`](@ref). Throw [`HTTPError`](@ref) for error statuses.
 
 No argument binding is performed; path parameters captured by the route pattern
 are available inside the handler via [`Servo.pathparams()`](@ref). The full path

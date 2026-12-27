@@ -1127,60 +1127,69 @@ end
     empty!(Servo.CONFIG)
 end
 
-@testset "routepath and fromhttp" begin
-    @test Servo.routepath("/") == "/"
-    @test Servo.routepath("///?x=1") == "/"
-    @test Servo.routepath("/%76%31//users?x=1") == "/v1/users"
-    @test Servo.routepath("/v1/items/a%2Fb/c/") == "/v1/items/a%2Fb/c"
+@testset "canonical route paths" begin
+    for (target, expected) in (
+        ("/", "/"), ("///?x=1", "/"), ("/%76%31//users?x=1", "/v1/users"),
+        ("/v1/items/a%2fb/c/", "/v1/items/a%2Fb/c"), ("/a%252Fb", "/a%252Fb"),
+        ("/a%3fb?x=1", "/a%3Fb"), ("/%2541", "/%2541"), ("/100%", "/100%25"),
+        ("/caf%C3%A9/a+b", "/café/a+b"),
+    )
+        path = Servo.routepath(target)
+        @test path == expected
+        @test Servo.pathsegments(path) == Servo.pathsegments(target)
+        @test Servo.routepath(path) == path
+    end
+end
 
-    # fromhttp handles abstractly-typed HTTP.Response values across standard bodies + StreamBody.
-    abstract_resp(kind::Int)::HTTP.Response =
-        kind == 1 ? HTTP.Response(200, ["X-K" => "1"], "hello") :
-        kind == 2 ? HTTP.Response(201, UInt8[0x6f, 0x6b]) :
-        kind == 3 ? HTTP.Response(204) :
-        kind == 4 ? HTTP.Response(200, HTTP.BytesBody(UInt8[0x41, 0x42])) :
-        kind == 5 ? HTTP.Response(200, HTTP.BytesBody(codeunits("str"))) :
-        kind == 6 ? HTTP.Response(200, HTTP.EmptyBody(); headers=["Content-Type" => "text/plain"], content_length=Int64(42)) :
-        kind == 7 ? HTTP.Response(200, HTTP.SSEStream()) :
-        HTTP.Response(200, Servo.StreamBody(HTTP.SSEStream()))
+@testset "HTTP response conversion" begin
+    bytes = UInt8[0x6f, 0x6b]
+    for (body, expected) in (
+        ("hello", "hello"), (bytes, bytes), (HTTP.BytesBody(bytes), bytes),
+        (codeunits("str"), "str"), (HTTP.BytesBody(codeunits("str")), "str"),
+    )
+        r = HTTP.Response(201, body; headers=["X-K" => "1"])
+        converted = Servo.fromhttp(r)
+        @test converted isa Servo.Response && converted.status == 201
+        @test Servo.header(converted, "X-K") == "1"
+        @test converted.body === expected
+        @test Servo.toresponse(Servo.TextFormat(), r).body === expected
+    end
+    for data in (copy(bytes), codeunits("ok"))
+        body = HTTP.BytesBody(data)
+        @test HTTP.body_read!(body, zeros(UInt8, 1)) == 1
+        r = HTTP.Response(200, body)
+        @test Servo.fromhttp(r).body == UInt8[0x6b]
+        @test Servo.toresponse(Servo.TextFormat(), r).body == UInt8[0x6b]
+        @test length(body) == 1
+    end
 
-    r1 = Servo.fromhttp(abstract_resp(1))
-    @test r1 isa Servo.Response && r1.status == 200 && r1.body == "hello" && Servo.header(r1, "X-K") == "1"
-    r2 = Servo.fromhttp(abstract_resp(2))
-    @test r2 isa Servo.Response && r2.status == 201 && r2.body == UInt8[0x6f, 0x6b]
-    r3 = Servo.fromhttp(abstract_resp(3))
-    @test r3 isa Servo.Response && r3.status == 204 && isempty(r3.body)
-    r4 = Servo.fromhttp(abstract_resp(4))
-    @test r4 isa Servo.Response && r4.body == UInt8[0x41, 0x42]
-    r5 = Servo.fromhttp(abstract_resp(5))
-    @test r5 isa Servo.Response && r5.body == "str"
-    r6 = Servo.fromhttp(abstract_resp(6))
-    @test r6 isa Servo.Response && Servo.header(r6, "Content-Length") == "42"
-    r7 = Servo.fromhttp(abstract_resp(7))
-    @test r7 isa Servo.NativeResponse && r7.response isa HTTP.Response{Servo.StreamBody}
-    HTTP.body_close!(r7.response.body)
-    r8 = Servo.fromhttp(abstract_resp(8))
-    @test r8 isa Servo.NativeResponse && r8.response isa HTTP.Response{Servo.StreamBody}
-    HTTP.body_close!(r8.response.body)
+    custom = EndlessBody(false)
+    @test_throws ArgumentError Servo.fromhttp(HTTP.Response(200, custom))
+    wrapped = HTTP.Response(200, Servo.StreamBody(custom))
+    @test Servo.fromhttp(wrapped).response === wrapped
+    @test Servo.toresponse(Servo.TextFormat(), wrapped).response === wrapped
+    HTTP.body_close!(wrapped.body)
+    @test HTTP.body_closed(custom)
 
-    # Raw handler returning Servo.fromhttp(...) passes through toresponse without re-wrapping.
+    # Exercise both branches of the raw handler pipeline with an erased response.
     router = Servo.Router()
-    Servo.register!(router, :GET, "/abstract/{kind}", function(req::HTTP.Request)
-        k = parse(Int, Servo.pathparams()[:kind])
-        return Servo.fromhttp(abstract_resp(k))
+    current = Ref{HTTP.Response}(HTTP.Response(204))
+    Servo.register!(router, :GET, "/response", function(req::HTTP.Request)
+        return Servo.fromhttp(current[])
     end; auth=Servo.Public())
     handler = Servo.httphandler(router)
-    @test String(handler(HTTP.Request("GET", "/abstract/1")).body) == "hello"
-    @test handler(HTTP.Request("GET", "/abstract/3")).status == 204
-    @test String(handler(HTTP.Request("GET", "/abstract/5")).body) == "str"
-    head_resp = handler(HTTP.Request("HEAD", "/abstract/6"))
-    @test head_resp.content_length == 42
-    # Already-wrapped StreamBody is not double-wrapped by toresponse.
-    sb = Servo.StreamBody(HTTP.SSEStream())
-    raw_sb = HTTP.Response(200, sb)
-    wrapped = Servo.toresponse(Servo.TextFormat(), raw_sb)
-    @test wrapped isa Servo.NativeResponse && wrapped.response === raw_sb
-    HTTP.body_close!(sb)
+    @test handler(HTTP.Request("GET", "/response")).status == 204
+    current[] = HTTP.Response(200, HTTP.EmptyBody(); content_length=42)
+    @test handler(HTTP.Request("HEAD", "/response")).content_length == 42
+    @test !HTTP.hasheader(current[], "Content-Length")
+    current[] = HTTP.Response(200, HTTP.BytesBody(codeunits("str")))
+    @test handler(HTTP.Request("GET", "/response")).body == "str"
+    stream = HTTP.SSEStream()
+    current[] = HTTP.Response(200, stream; headers=["Content-Type" => "text/event-stream"])
+    head = handler(HTTP.Request("HEAD", "/response"))
+    @test head isa HTTP.Response{Servo.StreamBody}
+    @test HTTP.header(head, "Content-Type") == "text/event-stream"
+    @test HTTP.body_closed(stream)
 end
 
 end # @testset "Servo"
