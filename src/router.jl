@@ -6,7 +6,8 @@ matching. Routers are plain values: construct as many as you like (isolated
 routers make endpoints unit-testable) and pass one to `Servo.run!`/`Servo.serve!`.
 The `@GET`/`@POST`/… macros default to the global `Servo.ROUTER` for convenience.
 Use `register!` and `empty!` to update a router. Treat the `endpoints` vector and
-its patterns as read-only when inspecting it.
+its patterns as read-only. `Router(endpoints, lock)` takes a shallow copy of the
+endpoint list so each router can update its own index independently.
 """
 struct Router
     endpoints::Vector{Endpoint}
@@ -18,7 +19,8 @@ struct Router
     fallback::Vector{Int}
 
     function Router(endpoints, lk)
-        r = new(endpoints, lk, Dict{String,Vector{Int}}[], Int[])
+        routes = lock(() -> collect(Endpoint, endpoints), lk)
+        r = new(routes, lk, Dict{String,Vector{Int}}[], Int[])
         for (i, ep) in pairs(r.endpoints)
             indexroute!(r, ep, i)
         end
@@ -68,7 +70,7 @@ function candidates(r::Router, segs)
     return Iterators.flatten(buckets)
 end
 
-Router() = Router(Endpoint[], ReentrantLock())
+Router() = Router((), ReentrantLock())
 
 function Base.empty!(r::Router)
     lock(r.lock) do
@@ -165,7 +167,7 @@ emergent: compare the two patterns segment by segment from the left, ranking
 literal > single-segment match (`{name}`/`*`) > catch-all (`{name...}`/`**`); the
 first position that differs decides, and a full tie goes to the earlier-registered
 endpoint. So `/users/me` beats `/users/{id}`, `/a/{x}/c` beats `/{y}/b/c`, and
-any fixed-length pattern beats a catch-all where they overlap.
+`/a/**` beats `/{x}/{y}` because the first segment decides the match.
 """
 matchroute(r::Router, method::AbstractString, path::AbstractString) =
     matchroute(r, routemethod(method), splitsegments(path))

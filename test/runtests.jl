@@ -282,7 +282,8 @@ end
     @test_logs (:warn, r"replacing") add(:GET, "/v1/teams/{team}/info")
     @test length(r.endpoints) == 8
     @test Servo.matchroute(r, :GET, segs) == (r.endpoints[3], Dict(:team => "7"))
-    copied = Servo.Router(copy(r.endpoints), ReentrantLock())
+    # Emptying the source router must not invalidate the copy's index.
+    copied = Servo.Router(r.endpoints, r.lock)
     # A pre-populated vector can contain equal shapes. A full tie still
     # goes to the earlier endpoint, including after replacement.
     tied = Servo.Router([a, r.endpoints[3]], ReentrantLock())
@@ -295,6 +296,9 @@ end
     @test Servo.matchroute(copied, :GET, segs)[2] == Dict(:team => "7")
     again = add(:GET, "/v1/teams/{id}/info")
     @test Servo.matchroute(r, :GET, segs)[1] === again
+    add(:GET, "/{x}/{y}")
+    firstliteral = add(:GET, "/a/**")
+    @test Servo.matchroute(r, "GET", "/a/b")[1] === firstliteral
 end
 
 @testset "the index finds what a scan of every endpoint finds" begin
@@ -304,17 +308,18 @@ end
     # Every pattern of up to three segments built from two literals, a capture
     # and a wildcard, with and without a catch-all tail. A capture and a
     # wildcard have the same shape, so many registrations replace an endpoint.
-    # POST only gets the patterns with an even number of leading segments, so
-    # some paths match under GET alone.
+    # POST requires the literal "a", so skipping its bucket changes Allow.
     @test_logs match_mode=:any (:warn, r"replacing") begin
         for len in 0:3, choice in Iterators.product(ntuple(_ -> 1:4, len)...), tail in ("", "/**")
             parts = [("a", "b", "{x$i}", "*")[c] for (i, c) in enumerate(choice)]
             path = "/" * join(parts, "/") * tail
             Servo.register!(r, :GET, path, handler; auth)
-            iseven(len) && Servo.register!(r, :POST, path, handler; auth)
+            "a" in parts && Servo.register!(r, :POST, path, handler; auth)
         end
     end
-    @test length(r.endpoints) == 100
+    # Three distinct shapes per position for GET. POST excludes all shapes
+    # without "a". Each shape is registered with and without a catch-all.
+    @test length(r.endpoints) == 2 * sum(3^n + (3^n - 2^n) for n in 0:3)
 
     # The most specific pattern for the method and every method with a matching
     # pattern, found by checking each endpoint in turn.
