@@ -501,6 +501,7 @@ end
 end
 
 include("ratelimit_tests.jl")
+include("http_hardening_tests.jl")
 
 @testset "JSON format extension" begin
     @test Base.get_extension(Servo, :ServoJSONExt) !== nothing
