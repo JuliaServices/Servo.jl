@@ -145,11 +145,8 @@ struct RawFn{F}
     f::F
 end
 
-# Check an endpoint's method, auth and format, parse its path, and return its
-# display name, path segments and params. None of this depends on the type of the
-# target or handler, so it is never inlined: a program with hundreds of endpoints
-# compiles it once, not once per handler type. Pass `params = nothing` for a raw
-# route, which binds no arguments: its params then list the path's captures.
+# Keep validation out of the code compiled for each handler type. Raw routes
+# pass `nothing` to derive their introspection parameters from the path.
 @noinline function endpoint_metadata(method::Symbol, path::AbstractString,
                                      params::Union{Nothing, Vector{Param}}, auth,
                                      name::AbstractString, format::Format)

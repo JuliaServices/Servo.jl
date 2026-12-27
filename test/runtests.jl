@@ -147,22 +147,23 @@ end
     alone = Servo.Router()
     Servo.register!(alone, :GET, "/items/{id}", handler; auth)
     shared = Servo.Router()
+    Servo.register!(shared, :GET, "/items/{rest...}", handler; auth)
     for method in (:GET, :PUT, :DELETE)
         Servo.register!(shared, method, "/items/{id}", handler; auth)
     end
-    Servo.register!(shared, :GET, "/items/{rest...}", handler; auth)
     segs = ["items", "42"]
-    @test Servo.matchroute(shared, :GET, segs) == (shared.endpoints[1], Dict(:id => "42"))
-    @test Servo.matchroute(shared, :GET, ["other"]) === nothing
+    @test Servo.matchroute(shared, :GET, segs) == (shared.endpoints[2], Dict(:id => "42"))
+    missing = ["other", "42"]
+    @test Servo.matchroute(shared, :GET, missing) === nothing
     allocated(r, method, segs=segs) = @allocated Servo.matchroute(r, method, segs)
     allocated(alone, :GET); allocated(alone, :PUT); allocated(shared, :GET); allocated(shared, :POST)
-    allocated(shared, :GET, ["other"])
+    allocated(shared, :GET, missing)
     # Captures are built once, for the endpoint that wins. Other endpoints that
     # match the path add nothing, and a 404 or a 405 builds none.
     @test allocated(shared, :GET) <= allocated(alone, :GET)
     @test allocated(shared, :POST) == 0
     @test allocated(alone, :PUT) == 0
-    @test allocated(shared, :GET, ["other"]) == 0
+    @test allocated(shared, :GET, missing) == 0
 end
 
 @testset "wildcards & catch-alls" begin
@@ -259,6 +260,17 @@ end
     @test Servo.allowedmethods(r, ["files", "public", "info"]) == ["GET", "HEAD", "PUT"]
     @test_throws ArgumentError Servo.register!(r, :GET, "/files/{id}/{id}", handler; auth)
     @test_throws ArgumentError Servo.register!(r, :GET, "/files/{rest...}/tail", handler; auth)
+    @test_throws ArgumentError Servo.register!(r, :GET, "/files/bad-auth", handler; auth=:public)
+    @test_throws ArgumentError Servo.register!(r, :FETCH, "/files/bad-method", handler; auth)
+    ep = Servo.Endpoint(; method=:GET, path="/files/{id}", target=handler,
+        params=[Servo.Param(:id, String, :path)], rawhandler=handler, auth, format=Servo.TextFormat())
+    @test ep.binder === nothing
+    @test Servo.handle(ep, Dict(:id => "1"), TestRequest()).body == "ok"
+    @test_throws ArgumentError Servo.Endpoint(; method=:GET, path="/files/{id}", target=handler,
+        rawhandler=handler, auth)
+    @test_throws ArgumentError Servo.Endpoint(; method=:GET, path="/files/{id}", target=handler,
+        params=[Servo.Param(:id, String, :path)], binder=Servo.Binder((f, p, q, b) -> nothing),
+        rawhandler=handler, auth)
 end
 
 @testset "indexed routes and replacement" begin
@@ -575,6 +587,7 @@ end
 end
 
 include("ratelimit_tests.jl")
+include("http_hardening_tests.jl")
 
 @testset "JSON format extension" begin
     @test Base.get_extension(Servo, :ServoJSONExt) !== nothing

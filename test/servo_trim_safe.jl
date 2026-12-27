@@ -148,6 +148,12 @@ function _buildapp()
     Servo.register!(r, :GET, "/challenge", function challenge(req::HTTP.Request)
         throw(Servo.HTTPError(401, "no"; headers=["WWW-Authenticate" => "Bearer"], body="{}"))
     end; auth=Servo.Public(ratelimit=false))
+    Servo.register!(r, :GET, "/head-empty", function headempty(req::HTTP.Request)
+        HTTP.Response(200, HTTP.EmptyBody(); headers=["Content-Type" => "application/octet-stream"], content_length=Int64(9876))
+    end; auth=Servo.Public())
+    Servo.register!(r, :GET, "/binary-error", function binerror(req::HTTP.Request)
+        throw(Servo.HTTPError(400; headers=["Content-Type" => "application/octet-stream"], body=UInt8[0x01, 0x02]))
+    end; auth=Servo.Public())
     return r
 end
 
@@ -242,6 +248,21 @@ function _trim_http_transport(r::Servo.Router)::Nothing
     response = handler(HTTP.Request("GET", "/challenge"))
     _trim_assert(response.status == 401 && HTTP.header(response, "WWW-Authenticate") == "Bearer",
                  "HTTPError headers")
+
+    response = handler(HTTP.Request("HEAD", "/head-empty"))
+    _trim_assert(response isa Servo.HTTPResponse, "HEAD response matches Servo.HTTPResponse")
+    _trim_assert(response.status == 200 && response.content_length == 9876, "HEAD preserves Content-Length")
+
+    response = handler(HTTP.Request("GET", "/binary-error"))
+    _trim_assert(response isa Servo.HTTPResponse && response.status == 400 && length(response.body) == 2,
+                 "binary HTTPError body")
+
+    cors = Servo.cors_middleware(
+        req -> HTTP.Response(200, ["Vary" => "Origin"], "ok"),
+        ["https://app.example.com"],
+    )
+    cors_resp = cors(HTTP.Request("GET", "/", ["Origin" => "https://app.example.com"]))
+    _trim_assert(HTTP.header(cors_resp, "Vary") == "Origin", "CORS Vary deduplicated")
 
     # onerror maps exceptions, including Servo's own 404
     mapped = Servo.httphandler(r; onerror = function (e, ep, req)
