@@ -1257,6 +1257,71 @@ end
     empty!(Servo.CONFIG)
 end
 
+@testset "canonical route paths" begin
+    for (target, expected) in (
+        ("/", "/"), ("///?x=1", "/"), ("/%76%31//users?x=1", "/v1/users"),
+        ("/v1/items/a%2fb/c/", "/v1/items/a%2Fb/c"), ("/a%252Fb", "/a%252Fb"),
+        ("/a%3fb?x=1", "/a%3Fb"), ("/%2541", "/%2541"), ("/100%", "/100%25"),
+        ("/caf%C3%A9/a+b", "/café/a+b"),
+    )
+        path = Servo.routepath(target)
+        @test path == expected
+        @test Servo.pathsegments(path) == Servo.pathsegments(target)
+        @test Servo.routepath(path) == path
+    end
+end
+
+@testset "HTTP response conversion" begin
+    bytes = UInt8[0x6f, 0x6b]
+    for (body, expected) in (
+        ("hello", "hello"), (bytes, bytes), (HTTP.BytesBody(bytes), bytes),
+        (codeunits("str"), "str"), (HTTP.BytesBody(codeunits("str")), "str"),
+    )
+        r = HTTP.Response(201, body; headers=["X-K" => "1"])
+        converted = Servo.fromhttp(r)
+        @test converted isa Servo.Response && converted.status == 201
+        @test Servo.header(converted, "X-K") == "1"
+        @test converted.body === expected
+        @test Servo.toresponse(Servo.TextFormat(), r).body === expected
+    end
+    for data in (copy(bytes), codeunits("ok"))
+        body = HTTP.BytesBody(data)
+        @test HTTP.body_read!(body, zeros(UInt8, 1)) == 1
+        r = HTTP.Response(200, body)
+        @test Servo.fromhttp(r).body == UInt8[0x6b]
+        @test Servo.toresponse(Servo.TextFormat(), r).body == UInt8[0x6b]
+        @test length(body) == 1
+    end
+
+    custom = EndlessBody(false)
+    @test_throws ArgumentError Servo.fromhttp(HTTP.Response(200, custom))
+    wrapped = HTTP.Response(200, Servo.StreamBody(custom))
+    @test Servo.fromhttp(wrapped).response === wrapped
+    @test Servo.toresponse(Servo.TextFormat(), wrapped).response === wrapped
+    HTTP.body_close!(wrapped.body)
+    @test HTTP.body_closed(custom)
+
+    # Exercise both branches of the raw handler pipeline with an erased response.
+    router = Servo.Router()
+    current = Ref{HTTP.Response}(HTTP.Response(204))
+    Servo.register!(router, :GET, "/response", function(req::HTTP.Request)
+        return Servo.fromhttp(current[])
+    end; auth=Servo.Public())
+    handler = Servo.httphandler(router)
+    @test handler(HTTP.Request("GET", "/response")).status == 204
+    current[] = HTTP.Response(200, HTTP.EmptyBody(); content_length=42)
+    @test handler(HTTP.Request("HEAD", "/response")).content_length == 42
+    @test !HTTP.hasheader(current[], "Content-Length")
+    current[] = HTTP.Response(200, HTTP.BytesBody(codeunits("str")))
+    @test handler(HTTP.Request("GET", "/response")).body == "str"
+    stream = HTTP.SSEStream()
+    current[] = HTTP.Response(200, stream; headers=["Content-Type" => "text/event-stream"])
+    head = handler(HTTP.Request("HEAD", "/response"))
+    @test head isa HTTP.Response{Servo.StreamBody}
+    @test HTTP.header(head, "Content-Type") == "text/event-stream"
+    @test HTTP.body_closed(stream)
+end
+
 end # @testset "Servo"
 
 # OpenAPI 1 requires Julia 1.11. CI disables only this optional extension on 1.10.

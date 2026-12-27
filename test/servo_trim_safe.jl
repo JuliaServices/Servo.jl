@@ -154,6 +154,15 @@ function _buildapp()
     Servo.register!(r, :GET, "/binary-error", function binerror(req::HTTP.Request)
         throw(Servo.HTTPError(400; headers=["Content-Type" => "application/octet-stream"], body=UInt8[0x01, 0x02]))
     end; auth=Servo.Public())
+    Servo.register!(r, :GET, "/fromhttp/{kind}", function fromhttp_route(req::HTTP.Request)
+        kind = Servo.pathparams()[:kind]
+        resp = kind == "str" ? HTTP.Response(200, "ok-str") :
+            kind == "empty" ? HTTP.Response(204) :
+            kind == "bytes" ? HTTP.Response(200, HTTP.BytesBody(codeunits("cu"))) :
+            HTTP.Response(200, Servo.StreamBody(TickBody(1, false)))
+        # Force the same abstract input as a handler with an erased return type.
+        return Servo.fromhttp(Base.inferencebarrier(resp)::HTTP.Response)
+    end; auth=Servo.Public())
     return r
 end
 
@@ -171,8 +180,11 @@ function _trim_routing(r::Servo.Router)::Nothing
     _trim_assert(pp[:id] == "42", "path param captured")
     _trim_assert(Servo.matchroute(r, "PUT", "/items/42") === :method_not_allowed, "405")
     _trim_assert(Servo.matchroute(r, "GET", "/nope") === nothing, "404")
-    _trim_assert(length(r.endpoints) == 17, "route table size")
+    _trim_assert(first(r.endpoints) === ep, "first registered endpoint")
     _trim_assert(Servo.pathsegments("/%76%31//items/a%2Fb?x=1") == ["v1", "items", "a/b"], "path segments")
+    _trim_assert(Servo.routepath("/%76%31//items/a%2Fb?x=1") == "/v1/items/a%2Fb", "route path")
+    _trim_assert(Servo.routepath("/?x=1") == "/", "root route path")
+    _trim_assert(Servo.routepath("/%252F/%3f") == "/%252F/%3F", "escaped route path")
 
     # catch-all: binds the slash-joined remainder, needs at least one segment
     ep, pp = _getep(r, "GET", "/docs/guide/intro")
@@ -256,6 +268,16 @@ function _trim_http_transport(r::Servo.Router)::Nothing
     response = handler(HTTP.Request("GET", "/binary-error"))
     _trim_assert(response isa Servo.HTTPResponse && response.status == 400 && length(response.body) == 2,
                  "binary HTTPError body")
+
+    response = handler(HTTP.Request("GET", "/fromhttp/str"))
+    _trim_assert(response isa Servo.HTTPResponse && String(response.body) == "ok-str", "fromhttp String")
+    response = handler(HTTP.Request("GET", "/fromhttp/empty"))
+    _trim_assert(response isa Servo.HTTPResponse && response.status == 204, "fromhttp EmptyBody")
+    response = handler(HTTP.Request("GET", "/fromhttp/bytes"))
+    _trim_assert(response isa Servo.HTTPResponse && String(response.body) == "cu", "fromhttp CodeUnits BytesBody")
+    response = handler(HTTP.Request("GET", "/fromhttp/stream"))
+    _trim_assert(response isa Servo.HTTPResponse && response.status == 200, "fromhttp StreamBody")
+    HTTP.body_close!(response.body)
 
     cors = Servo.cors_middleware(
         req -> HTTP.Response(200, ["Vary" => "Origin"], "ok"),

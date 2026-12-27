@@ -65,15 +65,15 @@ end
 # ── request handling ────────────────────────────────────────────────────────
 
 """
-    Servo.handle(endpoint, pathparams, request) -> Servo.Response
+    Servo.handle(endpoint, pathparams, request) -> Union{Servo.Response, Servo.NativeResponse}
 
 The generic request pipeline entrypoint, shared by all transports. Extracts the
 query pairs and client address, plus body bytes for bound endpoints, from the
 (concretely typed) transport request, then invokes the endpoint's type-erased
-handler, which authenticates
-(or rate-limits a public endpoint), binds the target function's arguments, and
-packages the result. Throws `HTTPError` for all request-level failures;
-transports translate that into their wire format.
+handler, which authenticates (or rate-limits a public endpoint), binds the
+target function's arguments, and packages the result. Streaming HTTP responses
+are returned in a `NativeResponse`. Transports translate request failures such
+as `HTTPError` into their wire format.
 """
 function handle(ep::Endpoint, pathparams::AbstractDict{Symbol, <:AbstractString}, req)
     pp = pathparams isa Dict{Symbol, String} ? pathparams :
@@ -147,6 +147,7 @@ function checkauth(name::String, auth::AuthScheme, call::HandlerCall)
 end
 
 toresponse(::Format, r::Response) = r
+toresponse(::Format, r::NativeResponse) = r
 toresponse(::Format, ::Nothing) = Response(204)
 toresponse(fmt::Format, result) =
     Response(200, serialize(fmt, result); headers=["Content-Type" => mime(fmt)])
